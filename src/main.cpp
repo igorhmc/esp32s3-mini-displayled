@@ -8,6 +8,7 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
+#include <time.h>
 
 #if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
@@ -29,6 +30,10 @@ constexpr unsigned long kWifiConnectTimeoutMs = 12000;
 constexpr unsigned long kNowPlayingPollIntervalMs = 20000;
 constexpr unsigned long kScrollCyclePauseMs = 3000;
 constexpr char kNowPlayingApiUrl[] = "https://radio.forroemmilao.com/api/nowplaying/radiofem";
+constexpr char kNtpServer1[] = "pool.ntp.org";
+constexpr char kNtpServer2[] = "time.nist.gov";
+constexpr long kDefaultGmtOffsetSeconds = -3 * 3600;
+constexpr int kDaylightOffsetSeconds = 0;
 
 constexpr MD_MAX72XX::moduleType_t kHardwareType = MD_MAX72XX::FC16_HW;
 constexpr uint8_t kMaxDevices = 4;
@@ -125,6 +130,26 @@ unsigned long gNowPlayingLastSuccessMs = 0;
 bool gInInterCyclePause = false;
 bool gPauseNowPlayingChecked = false;
 unsigned long gInterCyclePauseUntilMs = 0;
+String gUiStatusMessage;
+bool gClockEnabled = false;
+unsigned long gClockLastTickMs = 0;
+bool gClockColonOn = true;
+String gClockLastRendered;
+long gGmtOffsetSeconds = kDefaultGmtOffsetSeconds;
+
+constexpr char kPrefKeyPhrases[] = "phrases";
+constexpr char kPrefKeyBrightness[] = "bright";
+constexpr char kPrefKeySpeed[] = "speed";
+constexpr char kPrefKeyNowPlaying[] = "np_on";
+constexpr char kPrefKeyClockEnabled[] = "clk_on";
+constexpr char kPrefKeyGmtOffsetSeconds[] = "tz_utc";
+constexpr char kPrefKeyWifiSsid[] = "wifi_ssid";
+constexpr char kPrefKeyWifiPassword[] = "wifi_pass";
+
+bool connectWiFiSta();
+void setupWiFiAp();
+void tickClockDisplay(bool force = false);
+void applyTimeSyncConfig();
 
 String toDisplayEncoding(String text) {
   const auto replaceGlyph = [&text](const char *utf8, uint8_t glyph) {
@@ -245,6 +270,11 @@ void setDisplayMessage(const String &message, bool force = false) {
 }
 
 void refreshDisplayMessage() {
+  if (gClockEnabled) {
+    tickClockDisplay(true);
+    return;
+  }
+
   if (gNowPlayingEnabled && !gIsApMode) {
     if (gNowPlayingMessage.length() > 0) {
       String combined = gManualMessage;
@@ -325,10 +355,30 @@ void loadPhrases(const String &rawText) {
 }
 
 void saveCurrentSettings(const String &phrasesRaw) {
-  gPreferences.putString("phrases", phrasesRaw);
-  gPreferences.putUChar("bright", gBrightness);
-  gPreferences.putInt("speed", gScrollSpeed);
-  gPreferences.putBool("np_on", gNowPlayingEnabled);
+  gPreferences.putString(kPrefKeyPhrases, phrasesRaw);
+  gPreferences.putUChar(kPrefKeyBrightness, gBrightness);
+  gPreferences.putInt(kPrefKeySpeed, gScrollSpeed);
+  gPreferences.putBool(kPrefKeyNowPlaying, gNowPlayingEnabled);
+  gPreferences.putBool(kPrefKeyClockEnabled, gClockEnabled);
+  gPreferences.putLong(kPrefKeyGmtOffsetSeconds, gGmtOffsetSeconds);
+}
+
+String readSavedWifiSsid() {
+  return gPreferences.getString(kPrefKeyWifiSsid, "");
+}
+
+String readSavedWifiPassword() {
+  return gPreferences.getString(kPrefKeyWifiPassword, "");
+}
+
+void saveWifiCredentials(const String &ssid, const String &password) {
+  gPreferences.putString(kPrefKeyWifiSsid, ssid);
+  gPreferences.putString(kPrefKeyWifiPassword, password);
+}
+
+void clearWifiCredentials() {
+  gPreferences.remove(kPrefKeyWifiSsid);
+  gPreferences.remove(kPrefKeyWifiPassword);
 }
 
 String htmlEscape(const String &input) {
@@ -354,11 +404,14 @@ String htmlEscape(const String &input) {
 }
 
 void handleRoot() {
-  const String savedRaw = gPreferences.getString("phrases", "");
+  const String savedRaw = gPreferences.getString(kPrefKeyPhrases, "");
   const String saved = htmlEscape(savedRaw);
   const String mode = htmlEscape(gIsApMode ? "AP" : "STA");
   const String network = htmlEscape(gIsApMode ? String(kApSsid) : WiFi.SSID());
   const String ip = htmlEscape(gIsApMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString());
+  const String wifiSsidSaved = htmlEscape(readSavedWifiSsid());
+  const String uiStatus = htmlEscape(gUiStatusMessage);
+  const int utcOffsetHours = static_cast<int>(gGmtOffsetSeconds / 3600);
   String html;
   html.reserve(8192);
 
@@ -380,25 +433,40 @@ void handleRoot() {
   html += "border:1px solid var(--line);background:rgba(255,248,226,.95);color:var(--txt);font-size:.86rem}";
   html += ".dot{width:8px;height:8px;border-radius:999px;background:var(--acc)}";
   html += "form{margin-top:14px;display:grid;gap:12px}label{font-size:.95rem;font-weight:600}";
-  html += "textarea,input[type='range']{width:100%}textarea{min-height:128px;resize:vertical;padding:10px;border-radius:12px;";
+  html += "textarea,input[type='range'],input[type='text'],input[type='password']{width:100%}";
+  html += "textarea,input[type='text'],input[type='password']{min-height:44px;padding:10px;border-radius:12px;";
   html += "border:1px solid var(--line);background:rgba(255,251,236,.98);color:var(--txt);font-size:1rem;line-height:1.35}";
+  html += "textarea{min-height:128px;resize:vertical}";
   html += ".rangeRow{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px}";
   html += ".val{font-weight:700;color:var(--acc2)}input[type='range']{accent-color:var(--acc2)}";
   html += ".toggle{display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid var(--line);";
   html += "border-radius:12px;background:rgba(255,248,226,.95)}.toggle input{margin-top:2px;transform:scale(1.2)}";
   html += ".btn{appearance:none;border:none;border-radius:12px;background:linear-gradient(90deg,var(--acc),var(--acc2));";
   html += "color:#fff;font-size:1rem;font-weight:800;padding:12px 14px;cursor:pointer}";
+  html += ".btn.alt{background:linear-gradient(90deg,var(--acc2),var(--acc))}";
   html += ".hint{font-size:.85rem;color:var(--muted)}";
+  html += ".ok{margin-top:10px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:rgba(255,248,226,.95);font-size:.9rem}";
   html += "@media (min-width:680px){.grid{grid-template-columns:repeat(3,minmax(0,1fr));}.card{padding:18px}}";
   html += "</style></head><body><div class='wrap'>";
   html += "<div class='card'><h1>FEM Display · ESP32-S3</h1>";
-  html += "<p class='muted'>Configure frases, brilho, velocidade e now playing.</p>";
+  html += "<p class='muted'>Configure frases, brilho, velocidade, rede, now playing e relogio.</p>";
   html += "<div class='grid'>";
   html += "<div class='badge'><span class='dot'></span>Modo: " + mode + "</div>";
   html += "<div class='badge'><span class='dot'></span>Rede: " + network + "</div>";
   html += "<div class='badge'><span class='dot'></span>IP: " + ip + "</div>";
   html += "</div>";
+  if (uiStatus.length() > 0) {
+    html += "<div class='ok'>" + uiStatus + "</div>";
+  }
   html += "<form method='POST' action='/set'>";
+  html += "<div><label for='wifi_ssid'>Wi-Fi SSID</label>";
+  html += "<input id='wifi_ssid' type='text' name='wifi_ssid' value='" + wifiSsidSaved + "' autocomplete='off'></div>";
+  html += "<div><label for='wifi_password'>Wi-Fi senha</label>";
+  html += "<input id='wifi_password' type='password' name='wifi_password' value='' placeholder='deixe vazio para manter senha salva' autocomplete='new-password'>";
+  html += "<p class='hint'>Na primeira vez, o ESP inicia em AP. Salve SSID/senha e clique em conectar.</p></div>";
+  html += "<div><label for='tz_offset'>Fuso horario UTC (horas)</label>";
+  html += "<input id='tz_offset' type='number' name='tz_offset' min='-12' max='14' step='1' value='" + String(utcOffsetHours) + "'>";
+  html += "<p class='hint'>Exemplo: Brasil (BRT) = -3, Portugal = 0, Italia = +1.</p></div>";
   html += "<div><label for='msg'>Frases (separe com ';')</label>";
   html += "<textarea id='msg' name='msg' rows='6'>" + saved + "</textarea>";
   html += "<p class='hint'>Exemplo: Forro em Milao;Siga @radio.forroemmilao</p></div>";
@@ -409,7 +477,11 @@ void handleRoot() {
   html += "<label class='toggle'><input type='checkbox' name='nowplaying' value='1' ";
   html += (gNowPlayingEnabled ? "checked" : "");
   html += "><span>Ativar now playing da radio.forroemmilao.com (somente em modo STA)</span></label>";
-  html += "<button class='btn' type='submit'>Salvar configuracao</button>";
+  html += "<label class='toggle'><input type='checkbox' name='clock_mode' value='1' ";
+  html += (gClockEnabled ? "checked" : "");
+  html += "><span>Ativar relogio (pausa frases e now playing; mostra HH:MM centralizado)</span></label>";
+  html += "<button class='btn alt' type='submit' name='action' value='save_wifi'>Salvar Wi-Fi e conectar</button>";
+  html += "<button class='btn' type='submit' name='action' value='save'>Salvar configuracao</button>";
   html += "</form><p class='hint'>Acesso mDNS: http://" + String(kMdnsHost) + ".local</p></div>";
   html += "<script>const b=document.getElementById('bright');const s=document.getElementById('speed');";
   html += "const bv=document.getElementById('brightVal');const sv=document.getElementById('speedVal');";
@@ -420,7 +492,7 @@ void handleRoot() {
 }
 
 void handleSet() {
-  String currentPhrases = gPreferences.getString("phrases", "");
+  String currentPhrases = gPreferences.getString(kPrefKeyPhrases, "");
 
   if (gServer.hasArg("msg")) {
     currentPhrases = gServer.arg("msg");
@@ -439,10 +511,61 @@ void handleSet() {
     startScrollMessage();
   }
 
+  if (gServer.hasArg("tz_offset")) {
+    const int parsedHours = gServer.arg("tz_offset").toInt();
+    const int constrainedHours = constrain(parsedHours, -12, 14);
+    gGmtOffsetSeconds = static_cast<long>(constrainedHours) * 3600;
+  }
+
   gNowPlayingEnabled = gServer.hasArg("nowplaying");
+  gClockEnabled = gServer.hasArg("clock_mode");
+  if (gClockEnabled) {
+    gNowPlayingEnabled = false;
+  }
   if (gNowPlayingEnabled && !gIsApMode) {
     gNowPlayingLastPollMs = 0;
   }
+
+  String action = gServer.arg("action");
+  String savedSsid = readSavedWifiSsid();
+  String savedPassword = readSavedWifiPassword();
+
+  if (gServer.hasArg("wifi_ssid")) {
+    savedSsid = gServer.arg("wifi_ssid");
+    savedSsid.trim();
+    if (savedSsid.length() == 0) {
+      clearWifiCredentials();
+      savedPassword = "";
+      gUiStatusMessage = "Wi-Fi removido. Mantido em modo AP.";
+    } else {
+      if (gServer.hasArg("wifi_password") && gServer.arg("wifi_password").length() > 0) {
+        savedPassword = gServer.arg("wifi_password");
+      }
+      saveWifiCredentials(savedSsid, savedPassword);
+      gUiStatusMessage = "Credenciais Wi-Fi salvas.";
+    }
+  }
+
+  if (action == "save_wifi") {
+    if (savedSsid.length() == 0) {
+      gUiStatusMessage = "Informe um SSID para conectar em modo STA.";
+    } else if (connectWiFiSta()) {
+      gUiStatusMessage = "Conectado em STA com sucesso.";
+    } else {
+      setupWiFiAp();
+      gUiStatusMessage = "Falha ao conectar no Wi-Fi. Voltou para AP.";
+    }
+  }
+
+  if (!gIsApMode && WiFi.status() == WL_CONNECTED) {
+    applyTimeSyncConfig();
+  }
+
+  if (gClockEnabled) {
+    gClockLastRendered = "";
+    tickClockDisplay(true);
+  }
+
   refreshDisplayMessage();
 
   saveCurrentSettings(currentPhrases);
@@ -456,6 +579,7 @@ void handleState() {
   json += "\"ssid\":\"" + String(gIsApMode ? kApSsid : WiFi.SSID()) + "\",";
   json += "\"ip\":\"" + String(gIsApMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString()) + "\",";
   json += "\"nowplaying\":" + String(gNowPlayingEnabled ? 1 : 0) + ",";
+  json += "\"clock\":" + String(gClockEnabled ? 1 : 0) + ",";
   json += "\"brightness\":" + String(gBrightness) + ",";
   json += "\"speed\":" + String(gScrollSpeed) + ",";
   json += "\"message_length\":" + String(gFullMessage.length());
@@ -484,6 +608,7 @@ void handleDiag() {
 }
 
 void setupWiFiAp() {
+  MDNS.end();
   WiFi.mode(WIFI_AP);
   if (!WiFi.softAP(kApSsid)) {
     Serial.println("[FAIL] Failed to start AP mode.");
@@ -502,8 +627,46 @@ void setupWiFiAp() {
   }
 }
 
+void tickClockDisplay(bool force) {
+  if (!gClockEnabled && !force) {
+    return;
+  }
+
+  const unsigned long now = millis();
+  if (!force && (now - gClockLastTickMs) < 1000) {
+    return;
+  }
+  gClockLastTickMs = now;
+  gClockColonOn = !gClockColonOn;
+
+  struct tm timeInfo;
+  String text;
+  if (getLocalTime(&timeInfo, 100)) {
+    char buffer[6];
+    snprintf(buffer, sizeof(buffer), "%02d%c%02d", timeInfo.tm_hour, gClockColonOn ? ':' : ' ', timeInfo.tm_min);
+    text = buffer;
+  } else {
+    text = gClockColonOn ? "--:--" : "-- --";
+  }
+
+  if (!force && text == gClockLastRendered) {
+    return;
+  }
+
+  gClockLastRendered = text;
+  gInInterCyclePause = false;
+  gPauseNowPlayingChecked = false;
+  gDisplay.displayClear();
+  gDisplay.displayText(text.c_str(), PA_CENTER, 0, 0, PA_PRINT, PA_NO_EFFECT);
+  gDisplay.displayAnimate();
+}
+
+void applyTimeSyncConfig() {
+  configTime(gGmtOffsetSeconds, kDaylightOffsetSeconds, kNtpServer1, kNtpServer2);
+}
+
 void tickNowPlaying() {
-  if (!gNowPlayingEnabled || gIsApMode || WiFi.status() != WL_CONNECTED) {
+  if (gClockEnabled || !gNowPlayingEnabled || gIsApMode || WiFi.status() != WL_CONNECTED) {
     return;
   }
 
@@ -572,16 +735,25 @@ void tickNowPlaying() {
 }
 
 bool connectWiFiSta() {
-  if (strlen(WIFI_SSID) == 0) {
+  String ssid = readSavedWifiSsid();
+  String password = readSavedWifiPassword();
+
+  if (ssid.length() == 0) {
+    ssid = WIFI_SSID;
+    password = WIFI_PASSWORD;
+  }
+
+  if (ssid.length() == 0) {
     return false;
   }
 
+  MDNS.end();
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.persistent(false);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.begin(ssid.c_str(), password.c_str());
 
-  Serial.printf("[INFO] Connecting to Wi-Fi SSID: %s\n", WIFI_SSID);
+  Serial.printf("[INFO] Connecting to Wi-Fi SSID: %s\n", ssid.c_str());
   const unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && (millis() - start) < kWifiConnectTimeoutMs) {
     delay(250);
@@ -598,6 +770,7 @@ bool connectWiFiSta() {
   gIsApMode = false;
   Serial.println("[OK] Wi-Fi connected (STA mode).");
   Serial.printf("[OK] STA IP: %s\n", WiFi.localIP().toString().c_str());
+  applyTimeSyncConfig();
 
   if (MDNS.begin(kMdnsHost)) {
     MDNS.addService("http", "tcp", 80);
@@ -611,21 +784,33 @@ bool connectWiFiSta() {
 }
 
 void setupNetwork() {
+  if (readSavedWifiSsid().length() == 0) {
+    Serial.println("[INFO] No saved Wi-Fi in NVS. Starting AP for first-time setup.");
+    setupWiFiAp();
+    return;
+  }
+
   if (!connectWiFiSta()) {
     setupWiFiAp();
   }
 }
 
 void loadPersistedSettings() {
-  gBrightness = gPreferences.getUChar("bright", 5);
+  gBrightness = gPreferences.getUChar(kPrefKeyBrightness, 5);
   gBrightness = static_cast<uint8_t>(constrain(gBrightness, kBrightnessMin, kBrightnessMax));
-  gScrollSpeed = gPreferences.getInt("speed", 150);
+  gScrollSpeed = gPreferences.getInt(kPrefKeySpeed, 150);
   gScrollSpeed = constrain(gScrollSpeed, kSpeedMin, kSpeedMax);
-  gNowPlayingEnabled = gPreferences.getBool("np_on", false);
+  gNowPlayingEnabled = gPreferences.getBool(kPrefKeyNowPlaying, false);
+  gClockEnabled = gPreferences.getBool(kPrefKeyClockEnabled, false);
+  gGmtOffsetSeconds = gPreferences.getLong(kPrefKeyGmtOffsetSeconds, kDefaultGmtOffsetSeconds);
+  gGmtOffsetSeconds = constrain(gGmtOffsetSeconds, static_cast<long>(-12 * 3600), static_cast<long>(14 * 3600));
+  if (gClockEnabled) {
+    gNowPlayingEnabled = false;
+  }
 
   gDisplay.setIntensity(gBrightness);
 
-  const String saved = gPreferences.getString("phrases", "");
+  const String saved = gPreferences.getString(kPrefKeyPhrases, "");
   loadPhrases(saved);
 }
 
@@ -656,6 +841,12 @@ void setup() {
 
 void loop() {
   gServer.handleClient();
+
+  if (gClockEnabled) {
+    tickClockDisplay(false);
+    return;
+  }
+
   if (gInInterCyclePause) {
     if (!gPauseNowPlayingChecked) {
       tickNowPlaying();

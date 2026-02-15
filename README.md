@@ -18,33 +18,51 @@ Se sua placa usar outra pinagem, ajuste no arquivo `src/main.cpp`.
 
 ## Recursos
 - Modo dual de rede:
-  - `STA` (conecta no seu Wi-Fi)
-  - fallback automatico para `AP` se nao houver credenciais ou se falhar conexao
+  - `AP` primeiro uso (configuracao via interface web)
+  - `STA` com credenciais salvas no dispositivo
+  - fallback automatico para `AP` se falhar conexao
 - AP fallback: `SSID: femdisplay`
 - mDNS: `http://femdisplay.local`
 - Suporte a caracteres PT no display (ex.: `á à â ã é ê í ó ô õ ú ç`, maiusculas e `@`)
 - Pagina web para:
+  - configurar Wi-Fi (`SSID` e senha) sem recompilar
+  - ajustar fuso horario UTC do relogio (ex.: `-3`, `0`, `+1`)
   - alterar frases (separadas por `;`)
   - ajustar brilho
   - ajustar velocidade
   - ativar/desativar `Now Playing` da radio
+  - ativar/desativar modo relogio (`HH:MM` centralizado)
 - Persistencia em NVS (`Preferences`)
 - Endpoint de estado: `GET /api/state`
 
-## Wi-Fi (modo STA com fallback AP)
-1. Copie `include/wifi_secrets.example.h` para `include/wifi_secrets.h`
-2. Preencha `WIFI_SSID` e `WIFI_PASSWORD`
-3. Regrave o firmware
+## Wi-Fi (AP first + STA salvo no NVS)
+1. Grave o firmware no ESP
+2. No primeiro boot, conecte no AP `femdisplay`
+3. Abra `http://femdisplay.local` (ou IP mostrado no serial)
+4. Preencha `Wi-Fi SSID` e `Wi-Fi senha`
+5. Clique em `Salvar Wi-Fi e conectar`
 
 Comportamento:
-- Se conectar no Wi-Fi configurado: roda em `STA` e usa o IP da sua rede
-- Se nao conectar: ativa automaticamente `AP` (`femdisplay`)
+- Sem Wi-Fi salvo: inicia em `AP` para configuracao
+- Com Wi-Fi salvo: tenta conectar em `STA`
+- Se nao conectar: volta automaticamente para `AP` (`femdisplay`)
+
+Observacao:
+- `wifi_secrets.h` continua suportado como fallback legado, mas o fluxo recomendado e configurar pelo painel web.
 
 ## Now Playing da radio.forroemmilao.com
 - Na pagina web, marque: `Ativar now playing da radio.forroemmilao.com (quando em STA)`
 - Endpoint usado no firmware: `https://radio.forroemmilao.com/api/nowplaying/radiofem`
 - Polling: a cada ~20s (primeira leitura ocorre logo apos conectar em STA)
 - Em `AP`, o display continua com as frases manuais salvas
+
+## Modo relogio
+- Na pagina web, marque: `Ativar relogio`
+- Quando ativo, o display para de rolar frases e ignora `Now Playing`
+- Exibicao centralizada no formato `HH:MM`
+- Os dois pontos (`:`) piscam a cada segundo
+- O horario e sincronizado via NTP quando o ESP esta em `STA`
+- O fuso horario pode ser ajustado no campo `Fuso horario UTC (horas)`
 
 ## Build e upload
 Dentro da pasta do projeto:
